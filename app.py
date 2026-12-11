@@ -2,8 +2,9 @@ from flask import Flask, render_template_string, request, jsonify
 import requests
 import time
 import math
-from datetime import datetime
+from datetime import datetime, timedelta
 from functools import lru_cache
+import os
 
 app = Flask(__name__)
 
@@ -20,6 +21,8 @@ LEAGUES = {
 }
 
 HOME_ADVANTAGE = {39: 1.12, 140: 1.11, 135: 1.13, 78: 1.10, 61: 1.09, 203: 1.14}
+LEAGUE_AVG_GOALS = {39: 2.75, 140: 2.55, 135: 2.65, 78: 3.05, 61: 2.70, 203: 2.60}
+RHO = -0.05
 
 def api_get(url, params=None, retries=3, timeout=12):
     for _ in range(retries):
@@ -80,29 +83,46 @@ def get_xg_data(team_id, league_id):
             else:
                 xg_for.append(away_xg)
                 xg_against.append(home_xg)
-        time.sleep(0.05)
+        time.sleep(0.04)
     return xg_for, xg_against
 
 def get_weighted_xg(team_id, league_id):
     xg_for, xg_against = get_xg_data(team_id, league_id)
-    if not xg_for: return None, None
+    if not xg_for: return None, None, "Yok"
     weights = [1.4, 1.25, 1.1, 1.0, 0.85][:len(xg_for)]
     w_sum = sum(weights)
     avg_for = sum(x * w for x, w in zip(xg_for, weights)) / w_sum
     avg_against = sum(x * w for x, w in zip(xg_against, weights)) / w_sum if xg_against else avg_for
-    return avg_for, avg_against
+    recent = sum(xg_for[:2]) / 2 if len(xg_for) >= 2 else avg_for
+    older = sum(xg_for[2:]) / max(1, len(xg_for[2:])) if len(xg_for) > 2 else avg_for
+    trend = "Yükseliş" if recent > older + 0.22 else ("Düşüş" if recent < older - 0.22 else "Stabil")
+    return avg_for, avg_against, trend
+
+def get_goal_trend(team_id, league_id):
+    data = api_get(f"{BASE_URL}/fixtures", {"team": team_id, "league": league_id, "season": 2026, "last": 5})
+    fixtures = data.get("response", [])
+    goals = [(f["goals"]["home"] or 0) if f["teams"]["home"]["id"] == team_id else (f["goals"]["away"] or 0) for f in fixtures]
+    if len(goals) < 3: return "Az veri"
+    recent = sum(goals[:2]) / 2
+    older = sum(goals[2:]) / max(1, len(goals[2:]))
+    return "Yükseliş" if recent > older + 0.35 else ("Düşüş" if recent < older - 0.35 else "Stabil")
+
+def poisson_prob(k, lam):
+    return math.exp(-lam) * (lam ** k) / math.factorial(k)
 
 def calculate_lambdas(home_id, away_id, league_id, match_date_str):
     hs = get_team_stats(home_id, league_id)
     as_ = get_team_stats(away_id, league_id)
-    if not hs or not as_: return None, None, "Yok", ""
+    if not hs or not as_: return None
 
-    xg_h = get_weighted_xg(home_id, league_id)
-    xg_a = get_weighted_xg(away_id, league_id)
+    xg_h_for, xg_h_against, trend_xg_h = get_weighted_xg(home_id, league_id)
+    xg_a_for, xg_a_against, trend_xg_a = get_weighted_xg(away_id, league_id)
+    trend_goal_h = get_goal_trend(home_id, league_id)
+    trend_goal_a = get_goal_trend(away_id, league_id)
 
-    if xg_h and xg_a and xg_h[0] and xg_a[0]:
-        base_h = (xg_h[0] * 0.65 + xg_a[1] * 0.35)
-        base_a = (xg_a[0] * 0.65 + xg_h[1] * 0.35)
+    if xg_h_for and xg_a_for and xg_h_against and xg_a_against:
+        base_h = (xg_h_for * 0.65 + xg_a_against * 0.35)
+        base_a = (xg_a_for * 0.65 + xg_h_against * 0.35)
         note = "xG+Savunma"
     else:
         base_h = (hs["avg_for"] + as_["avg_against"]) / 2
@@ -115,7 +135,46 @@ def calculate_lambdas(home_id, away_id, league_id, match_date_str):
 
     lh = base_h * home_boost * weather_factor
     la = base_a * 0.93 * weather_factor
-    return lh, la, note, weather_info
+
+    total = lh + la
+    conf = 70 if note == "xG+Savunma" else 60
+    if is_big: conf += 8
+
+    btts = round((1 - poisson_prob(0, lh)) * (1 - poisson_prob(0, la)) * 100, 1)
+
+    def ou(line):
+        under = sum(poisson_prob(g, total) for g in range(int(line)+1))
+        return round((1-under)*100, 1), round(under*100, 1)
+
+    o15u, o15a = ou(1.5)
+    o25u, o25a = ou(2.5)
+    o35u, o35a = ou(3.5)
+
+    ranges = {
+        "0-1": round((poisson_prob(0, total) + poisson_prob(1, total))*100, 1),
+        "2-3": round((poisson_prob(2, total) + poisson_prob(3, total))*100, 1),
+        "4-5": round((poisson_prob(4, total) + poisson_prob(5, total))*100, 1),
+        "6+": round(max(0, 1 - (poisson_prob(0, total)+poisson_prob(1, total)+poisson_prob(2, total)+poisson_prob(3, total)+poisson_prob(4, total)+poisson_prob(5, total)))*100, 1)
+    }
+
+    return {
+        "lh": round(lh, 2),
+        "la": round(la, 2),
+        "total": round(total, 2),
+        "note": note,
+        "weather": weather_info,
+        "trend_xg_h": trend_xg_h,
+        "trend_xg_a": trend_xg_a,
+        "trend_goal_h": trend_goal_h,
+        "trend_goal_a": trend_goal_a,
+        "conf": conf,
+        "btts": btts,
+        "o15": o15u,
+        "o25": o25u,
+        "o35": o35u,
+        "ranges": ranges,
+        "is_big": is_big
+    }
 
 HTML = """
 <!DOCTYPE html>
@@ -127,12 +186,13 @@ HTML = """
     <style>
         body { font-family: Arial; background: #0f172a; color: #e2e8f0; margin: 0; padding: 15px; }
         h1 { color: #38bdf8; text-align: center; }
-        input, button { padding: 10px; margin: 5px; border-radius: 6px; border: none; font-size: 14px; }
+        input, button { padding: 10px; margin: 5px; border-radius: 6px; border: none; }
         button { background: #2563eb; color: white; cursor: pointer; }
         .match { background: #1e293b; margin: 8px 0; padding: 12px; border-radius: 8px; cursor: pointer; }
         .match:hover { background: #334155; }
-        #result { background: #1e293b; padding: 15px; border-radius: 8px; margin-top: 15px; white-space: pre-wrap; }
-        .filters { text-align: center; margin: 10px 0; }
+        #result { background: #1e293b; padding: 15px; border-radius: 8px; margin-top: 15px; white-space: pre-wrap; line-height: 1.6; }
+        .best { color: #4ade80; font-weight: bold; }
+        .strong { color: #fbbf24; font-weight: bold; }
     </style>
 </head>
 <body>
@@ -141,7 +201,7 @@ HTML = """
         <input type="date" id="date">
         <button onclick="loadMatches()">Maçları Getir</button>
     </div>
-    <div class="filters">
+    <div style="text-align:center">
         <input type="text" id="ligSearch" placeholder="Lig Ara..." onkeyup="filterMatches()">
         <input type="text" id="macSearch" placeholder="Maç Ara..." onkeyup="filterMatches()">
     </div>
@@ -177,18 +237,26 @@ function filterMatches() {
 async function analyze(hid, aid, lid, date, home, away, lig) {
     document.getElementById('result').innerHTML = 'Analiz yapılıyor...';
     const res = await fetch(`/analyze?home=${hid}&away=${aid}&league=${lid}&date=${date}`);
-    const data = await res.json();
-    if (!data.lh) {
+    const d = await res.json();
+    if (!d.total) {
         document.getElementById('result').innerHTML = 'Veri alınamadı';
         return;
     }
     let txt = `<b>${home} vs ${away}</b> (${lig})\\n`;
-    txt += `Kaynak: ${data.note}\\n`;
-    txt += `Hava: ${data.weather}\\n`;
-    txt += `Beklenen: ${data.total} | Ev ${data.lh} | Dep ${data.la}\\n\\n`;
-    txt += `BTTS: %${data.btts}\\n`;
-    txt += `1.5 Üst: %${data.o15}\\n`;
-    txt += `2.5 Üst: %${data.o25}\\n`;
+    txt += `Güven: %${d.conf}  |  Kaynak: ${d.note}  |  ${d.is_big ? 'Büyük Lig' : 'Küçük Lig'}\\n`;
+    txt += `Hava: ${d.weather}\\n`;
+    txt += `xG Trend: Ev ${d.trend_xg_h}  |  Dep ${d.trend_xg_a}\\n`;
+    txt += `Gol Trend: Ev ${d.trend_goal_h}  |  Dep ${d.trend_goal_a}\\n`;
+    txt += `Beklenen: Toplam ${d.total}  |  Ev ${d.lh}  |  Dep ${d.la}\\n\\n`;
+    txt += `=== BTTS ===\\n  Karşılıklı Gol: %${d.btts}\\n\\n`;
+    txt += `=== Over/Under ===\\n`;
+    txt += `  1.5 Üst: %${d.o15}\\n`;
+    txt += `  2.5 Üst: %${d.o25}\\n`;
+    txt += `  3.5 Üst: %${d.o35}\\n\\n`;
+    txt += `=== Toplam Gol ===\\n`;
+    for (let r in d.ranges) {
+        txt += `  ${r}: %${d.ranges[r]}\\n`;
+    }
     document.getElementById('result').innerHTML = txt;
 }
 </script>
@@ -217,7 +285,7 @@ def matches():
                 "saat": f["fixture"]["date"][11:16],
                 "date": f["fixture"]["date"]
             })
-        time.sleep(0.04)
+        time.sleep(0.03)
     return jsonify(result)
 
 @app.route('/analyze')
@@ -227,23 +295,10 @@ def analyze():
     league = int(request.args.get('league'))
     date = request.args.get('date')
     res = calculate_lambdas(home, away, league, date)
-    if not res or not res[0]:
+    if not res:
         return jsonify({"error": True})
-    lh, la, note, weather = res
-    total = round(lh + la, 2)
-    btts = round((1 - math.exp(-lh)) * (1 - math.exp(-la)) * 100, 1)
-    o15 = round((1 - (math.exp(-total) * (1 + total))) * 100, 1)
-    o25 = round((1 - (math.exp(-total) * (1 + total + total**2/2))) * 100, 1)
-    return jsonify({
-        "lh": round(lh, 2),
-        "la": round(la, 2),
-        "total": total,
-        "note": note,
-        "weather": weather,
-        "btts": btts,
-        "o15": o15,
-        "o25": o25
-    })
+    return jsonify(res)
 
 if __name__ == '__main__':
-    app.run(host='0.0.0.0', port=5000)
+    port = int(os.environ.get("PORT", 5000))
+    app.run(host='0.0.0.0', port=port)
