@@ -1,2 +1,6 @@
-flask
+streamlit
 requests
+numpy
+scipy
+scikit-learn
+openai
